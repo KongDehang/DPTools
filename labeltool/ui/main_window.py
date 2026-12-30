@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import os
 import random
@@ -62,6 +62,8 @@ from ..services import (
     AnnotationIO,
     AutosaveController,
     ClassManager,
+    CocoIO,
+    DatasetAuditService,
     DatasetService,
     DocumentHistory,
     default_shortcut_bindings,
@@ -69,6 +71,7 @@ from ..services import (
     save_shortcut_bindings,
     to_key_sequence,
 )
+from .audit_dialog import DatasetAuditDialog
 from ..services.background_tasks import (
     DatasetScanResult,
     DatasetScanWorker,
@@ -1421,6 +1424,16 @@ QMessageBox QPushButton {
         merge_row.addWidget(self.export_splitter_button)
         merge_row.addWidget(self.export_extract_button)
         dataset_tools_section.content_layout_ref().addLayout(merge_row)
+
+        quality_row = QHBoxLayout()
+        self.export_audit_button = QPushButton("数据集质量体检")
+        self.export_audit_button.setObjectName("primaryButton")
+        self.export_audit_button.clicked.connect(self.run_dataset_quality_audit)
+        self.export_coco_button = QPushButton("导出 COCO JSON")
+        self.export_coco_button.clicked.connect(self.export_dataset_as_coco)
+        quality_row.addWidget(self.export_audit_button)
+        quality_row.addWidget(self.export_coco_button)
+        dataset_tools_section.content_layout_ref().addLayout(quality_row)
 
         extract_form = QFormLayout()
         extract_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
@@ -4881,6 +4894,23 @@ QMessageBox QPushButton {
             informative_text=f"跳过 {skipped} 个无标注或加载失败的文件。",
             details=f"导出目录：{target_dir}",
         )
+
+    def run_dataset_quality_audit(self) -> None:
+        if self.dataset_service.root_dir is None:
+            self._info_dialog("数据集质量体检", "请先加载数据集。")
+            return
+        report = DatasetAuditService().audit(self.dataset_service.root_dir)
+        DatasetAuditDialog(report, self).exec()
+
+    def export_dataset_as_coco(self) -> None:
+        if self.dataset_service.root_dir is None:
+            self._info_dialog("导出 COCO JSON", "请先加载数据集。")
+            return
+        out_file, _ = QFileDialog.getSaveFileName(self, "导出标准 COCO JSON", "annotations_coco.json", "JSON (*.json)")
+        if not out_file:
+            return
+        summary = CocoIO().export_dataset(self.dataset_service.root_dir, out_file, class_manager=self.class_manager)
+        self._info_dialog("COCO JSON 导出完成", f"已导出 {summary.image_count} 张图、{summary.annotation_count} 条标注至：\n{summary.output_path}")
 
     def merge_multiple_datasets(self) -> None:
         dataset_roots = self._collect_merge_roots()

@@ -204,12 +204,25 @@
             </section>
 
             <section class="mb-8">
-                <div class="rounded-xl bg-slate-50 p-4">
-                    <label class="inline-flex items-center">
-                        <input id="enable-random" type="checkbox" class="rounded text-primary focus:ring-primary" checked>
-                        <span class="ml-2 text-sm text-slate-700">启用随机划分</span>
-                    </label>
-                    <p class="ml-6 mt-1 text-xs text-slate-500">勾选则随机打乱文件顺序后划分，不勾选则按文件原有顺序依次分配到训练集、验证集和测试集</p>
+                <div class="rounded-xl bg-slate-50 p-4 space-y-3">
+                    <div>
+                        <label class="inline-flex items-center">
+                            <input id="enable-random" type="checkbox" class="rounded text-primary focus:ring-primary" checked>
+                            <span class="ml-2 text-sm text-slate-700 font-medium">启用随机划分</span>
+                        </label>
+                        <p class="ml-6 mt-1 text-xs text-slate-500">勾选则随机打乱文件顺序后划分，不勾选则按文件原有顺序依次分配到训练集、验证集和测试集</p>
+                    </div>
+                    <div id="seed-option-row" class="ml-6 flex flex-wrap items-center gap-3 pt-2 border-t border-slate-200">
+                        <label class="inline-flex items-center">
+                            <input id="enable-seed" type="checkbox" class="rounded text-primary focus:ring-primary" checked>
+                            <span class="ml-2 text-sm text-slate-700">固定随机种子（可复现实验）</span>
+                        </label>
+                        <div class="inline-flex items-center gap-2">
+                            <label for="random-seed" class="text-xs font-medium text-slate-600">Seed:</label>
+                            <input id="random-seed" type="number" value="42" step="1" class="w-28 rounded-lg border border-slate-300 bg-white px-3 py-1 text-sm outline-none focus:border-primary focus:ring-2 focus:ring-primary/20">
+                        </div>
+                        <span id="seed-status-hint" class="text-xs text-slate-500">相同种子下 train / valid / test 划分结果 100% 一致</span>
+                    </div>
                 </div>
             </section>
 
@@ -296,6 +309,9 @@
         const selectDest = document.getElementById('select-dest');
         const enableSubfolders = document.getElementById('enable-subfolders');
         const enableRandom = document.getElementById('enable-random');
+        const enableSeed = document.getElementById('enable-seed');
+        const randomSeedInput = document.getElementById('random-seed');
+        const seedOptionRow = document.getElementById('seed-option-row');
         const imageExtensions = document.getElementById('image-extensions');
         const labelExtensions = document.getElementById('label-extensions');
         const startSplit = document.getElementById('start-split');
@@ -346,7 +362,31 @@
         }
 
         function naturalCompare(leftValue, rightValue) {
-            return String(leftValue).localeCompare(String(rightValue), undefined, { numeric: true, sensitivity: 'base' });
+            const leftStr = String(leftValue);
+            const rightStr = String(rightValue);
+            const leftParts = leftStr.split(/(\d+)/);
+            const rightParts = rightStr.split(/(\d+)/);
+            const len = Math.min(leftParts.length, rightParts.length);
+            for (let i = 0; i < len; i += 1) {
+                const a = leftParts[i];
+                const b = rightParts[i];
+                if (a === b) continue;
+                const aNum = /^\d+$/.test(a);
+                const bNum = /^\d+$/.test(b);
+                if (aNum && bNum) {
+                    const diff = Number(a) - Number(b);
+                    if (diff !== 0) return diff;
+                }
+                const la = a.toLowerCase();
+                const lb = b.toLowerCase();
+                if (la < lb) return -1;
+                if (la > lb) return 1;
+                return a < b ? -1 : 1;
+            }
+            if (leftParts.length !== rightParts.length) {
+                return leftParts.length - rightParts.length;
+            }
+            return leftStr < rightStr ? -1 : (leftStr > rightStr ? 1 : 0);
         }
 
         function getCurrentDatasetTotal() {
@@ -518,9 +558,7 @@
                     throw new Error('比例总和必须大于 0');
                 }
 
-                const trainCount = Math.round((train / total) * totalFiles);
-                const validCount = Math.round((valid / total) * totalFiles);
-                const testCount = totalFiles - trainCount - validCount;
+                const [trainCount, validCount, testCount] = allocateCountsByWeights(totalFiles, [train, valid, test]);
                 return { train: trainCount, valid: validCount, test: testCount, total: totalFiles };
             }
 
@@ -1032,13 +1070,71 @@
             return classMap;
         }
 
-        function shuffleArray(array) {
+        function normalizeSeedValue(rawSeed) {
+            const parsed = Number.parseInt(String(rawSeed ?? '42').trim(), 10);
+            if (!Number.isFinite(parsed)) {
+                return 42;
+            }
+            return parsed >>> 0;
+        }
+
+        function createSeededRng(seed) {
+            let state = normalizeSeedValue(seed);
+            return function nextRandom() {
+                state = (state + 0x6D2B79F5) >>> 0;
+                let t = Math.imul(state ^ (state >>> 15), 1 | state);
+                t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+                return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+            };
+        }
+
+        function getActiveRngConfig() {
+            const useRandom = Boolean(enableRandom && enableRandom.checked);
+            const useSeed = useRandom && Boolean(enableSeed && enableSeed.checked);
+            const seed = useSeed ? normalizeSeedValue(randomSeedInput ? randomSeedInput.value : 42) : null;
+            return {
+                useRandom,
+                useSeed,
+                seed,
+                rng: useSeed ? createSeededRng(seed) : Math.random,
+            };
+        }
+
+        function updateSeedControlState() {
+            const useRandom = Boolean(enableRandom && enableRandom.checked);
+            if (seedOptionRow) {
+                seedOptionRow.classList.toggle('opacity-50', !useRandom);
+            }
+            if (enableSeed) {
+                enableSeed.disabled = !useRandom;
+            }
+            if (randomSeedInput) {
+                randomSeedInput.disabled = !useRandom || !(enableSeed && enableSeed.checked);
+            }
+        }
+
+        function shuffleArray(array, rng = Math.random) {
             const newArray = [...array];
             for (let index = newArray.length - 1; index > 0; index -= 1) {
-                const swapIndex = Math.floor(Math.random() * (index + 1));
+                const swapIndex = Math.floor(rng() * (index + 1));
                 [newArray[index], newArray[swapIndex]] = [newArray[swapIndex], newArray[index]];
             }
             return newArray;
+        }
+
+        function planDeterministicSplit(items, targets, { useRandom = true, useSeed = true, seed = 42 } = {}) {
+            const ordered = [...items];
+            const rng = useSeed ? createSeededRng(seed) : Math.random;
+            const processed = useRandom ? shuffleArray(ordered, rng) : ordered;
+            const trainCount = targets.train || 0;
+            const validCount = targets.valid || 0;
+            const testCount = targets.test || 0;
+            return {
+                seed: useRandom && useSeed ? normalizeSeedValue(seed) : null,
+                train: processed.slice(0, trainCount),
+                valid: processed.slice(trainCount, trainCount + validCount),
+                test: processed.slice(trainCount + validCount, trainCount + validCount + testCount),
+            };
         }
 
         async function ensureDirectoryExists(parentDir, dirName) {
@@ -1202,9 +1298,24 @@
         function log(message) {
             const entry = document.createElement('div');
             entry.className = 'mb-1 border-b border-slate-100 pb-1 last:border-b-0 last:pb-0';
-            entry.innerHTML = `<span class="text-slate-500">[${new Date().toLocaleTimeString()}]</span> ${message}`;
+            const ts = document.createElement('span');
+            ts.className = 'text-slate-500';
+            ts.textContent = `[${new Date().toLocaleTimeString()}] `;
+            const body = document.createElement('span');
+            body.textContent = String(message);
+            entry.appendChild(ts);
+            entry.appendChild(body);
             logContainer.appendChild(entry);
             logContainer.scrollTop = logContainer.scrollHeight;
+        }
+
+        function renderResultSummary(items) {
+            resultDetails.textContent = '';
+            for (const text of items) {
+                const li = document.createElement('li');
+                li.textContent = String(text);
+                resultDetails.appendChild(li);
+            }
         }
 
         function updateProgress(percent, text) {
@@ -1277,7 +1388,14 @@
                 updateProgress(0, '开始准备数据集划分...');
 
                 const useSubfolders = enableSubfolders.checked;
-                const useRandom = enableRandom.checked;
+                const rngConfig = getActiveRngConfig();
+                const useRandom = rngConfig.useRandom;
+                const splitRng = rngConfig.rng;
+                if (useRandom) {
+                    log(rngConfig.useSeed ? `随机划分已启用（固定种子 Seed = ${rngConfig.seed}，结果可复现）` : '随机划分已启用（未固定种子）');
+                } else {
+                    log('顺序划分模式（保持原始自然排序）');
+                }
 
                 if (datasetType === 'paired') {
                     const imageExts = parseExtensions(imageExtensions.value);
@@ -1297,7 +1415,7 @@
                     let filePairsToProcess = [...allFilePairs];
                     if (useRandom) {
                         updateProgress(10, '正在随机排序文件...');
-                        filePairsToProcess = shuffleArray(filePairsToProcess);
+                        filePairsToProcess = shuffleArray(filePairsToProcess, splitRng);
                     } else {
                         updateProgress(10, '使用文件原有顺序...');
                     }
@@ -1378,12 +1496,13 @@
                     reporter.finish('数据集划分完成!');
                     updateProgress(100, '数据集划分完成!');
 
-                    resultDetails.innerHTML = `
-                        <li>训练集: ${trainCount} 个文件对</li>
-                        <li>验证集: ${validCount} 个文件对</li>
-                        <li>测试集: ${testCount} 个文件对</li>
-                        <li>存储位置: ${destPath.value}</li>
-                    `;
+                    renderResultSummary([
+                        `训练集: ${trainCount} 个文件对`,
+                        `验证集: ${validCount} 个文件对`,
+                        `测试集: ${testCount} 个文件对`,
+                        `随机策略: ${rngConfig.useRandom ? (rngConfig.useSeed ? `固定种子 Seed=${rngConfig.seed}` : '非固定随机') : '顺序划分'}`,
+                        `存储位置: ${destPath.value}`,
+                    ]);
                 } else {
                     const imageExts = parseExtensions(imageExtensions.value);
 
@@ -1437,7 +1556,7 @@
 
                     for (let classIndex = 0; classIndex < classEntries.length; classIndex += 1) {
                         const classEntry = classEntries[classIndex];
-                        const classSamples = useRandom ? shuffleArray(classEntry.samples) : [...classEntry.samples];
+                        const classSamples = useRandom ? shuffleArray(classEntry.samples, splitRng) : [...classEntry.samples];
                         const [classTrainCount, classValidCount, classTestCount] = allocationMatrix[classIndex];
                         const classSplitDir = classSplitDirs[classIndex];
 
@@ -1467,13 +1586,14 @@
                     reporter.finish('分类数据集划分完成!');
                     updateProgress(100, '分类数据集划分完成!');
 
-                    resultDetails.innerHTML = `
-                        <li>训练集: ${splitTargets.train} 个样本</li>
-                        <li>验证集: ${splitTargets.valid} 个样本</li>
-                        <li>测试集: ${splitTargets.test} 个样本</li>
-                        <li>类别数: ${classEntries.length}</li>
-                        <li>存储位置: ${destPath.value}</li>
-                    `;
+                    renderResultSummary([
+                        `训练集: ${splitTargets.train} 个样本`,
+                        `验证集: ${splitTargets.valid} 个样本`,
+                        `测试集: ${splitTargets.test} 个样本`,
+                        `类别数: ${classEntries.length}`,
+                        `随机策略: ${rngConfig.useRandom ? (rngConfig.useSeed ? `固定种子 Seed=${rngConfig.seed}` : '非固定随机') : '顺序划分'}`,
+                        `存储位置: ${destPath.value}`,
+                    ]);
                 }
 
                 successMessage.classList.remove('hidden');
@@ -1504,6 +1624,9 @@
             trainCountInput.value = 0;
             validCountInput.value = 0;
             testCountInput.value = 0;
+            if (enableSeed) enableSeed.checked = true;
+            if (randomSeedInput) randomSeedInput.value = 42;
+            updateSeedControlState();
 
             totalFilesCount.textContent = '0';
             scanStatus.textContent = '(请先选择源目录)';
@@ -1554,11 +1677,25 @@
         imageExtensions.addEventListener('change', scanSourceDirectory);
         labelExtensions.addEventListener('change', scanSourceDirectory);
 
+        enableRandom.addEventListener('change', updateSeedControlState);
+        if (enableSeed) enableSeed.addEventListener('change', updateSeedControlState);
         startSplit.addEventListener('click', splitDataset);
         resetButton.addEventListener('click', resetAll);
 
+        window.__DPToolsSplitter = {
+            normalizeSeedValue,
+            createSeededRng,
+            shuffleArray,
+            getActiveRngConfig,
+            planDeterministicSplit,
+            naturalCompare,
+            getSplitTargets,
+            log,
+        };
+
         updateDatasetTypeUI();
         setMode('ratio');
+        updateSeedControlState();
         resetAll();
     </script>
 </body>

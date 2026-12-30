@@ -1,0 +1,10 @@
+[project]
+name = "dptools-labelbox"
+version = "0.2.0"
+description = "LabelBox CV annotation & dataset engineering toolkit"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"

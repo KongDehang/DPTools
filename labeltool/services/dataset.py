@@ -108,10 +108,24 @@ class DatasetService:
         except Exception:
             return candidate.name
 
+    def _normalized_rel_parent(self, path: Path) -> tuple[str, ...]:
+        role_dirs = {
+            "image", "images", "img", "imgs", "jpegimages",
+            "label", "labels", "annot", "annotation", "annotations", "ann",
+            "mask", "masks", "seg", "segs", "segmentation", "segmentations",
+        }
+        try:
+            rel_parts = path.relative_to(self.root_dir).parent.parts if self.root_dir else path.parent.parts
+        except ValueError:
+            rel_parts = path.parent.parts
+        return tuple(p.lower() for p in rel_parts if p.lower() not in role_dirs)
+
     def _candidate_score(self, image_path: Path, label_path: Path) -> tuple[int, int, int]:
         score = 0
         if label_path.parent == image_path.parent:
             score += 100
+        elif self._normalized_rel_parent(image_path) == self._normalized_rel_parent(label_path):
+            score += 80
         if label_path.stem.lower() == image_path.stem.lower():
             score += 20
         if label_path.parent.name.lower() in {

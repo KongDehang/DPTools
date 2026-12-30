@@ -1,0 +1,58 @@
+{
+  "language": "python",
+  "target_dirs": [
+    "labeltool"
+  ],
+  "pure_dirs": [
+    "labeltool/models.py",
+    "labeltool/services/annotation_io.py",
+    "labeltool/services/annotation_diagnostics.py",
+    "labeltool/services/class_manager.py",
+    "labeltool/services/dataset.py",
+    "labeltool/services/geometry.py",
+    "labeltool/services/history.py",
+    "labeltool/services/coco_io.py",
+    "labeltool/services/dataset_audit.py",
+    "labeltool/cli.py"
+  ],
+  "pure_forbidden_imports": [
+    "PyQt5",
+    "PyQt6",
+    "PySide6"
+  ],
+  "banned_dependencies": [],
+  "max_file_lines": 500,
+  "max_file_lines_overrides": {
+    "labeltool/ui/main_window.py": 5760,
+    "labeltool/ui/statistics_widget.py": 980,
+    "labeltool/ui/canvas.py": 850,
+    "labeltool/services/annotation_io.py": 680
+  },
+  "legacy_silent_except_allowlist": {
+    "labeltool/ui/main_window.py": 18,
+    "labeltool/services/annotation_io.py": 5,
+    "labeltool/services/class_manager.py": 3,
+    "labeltool/services/dataset.py": 1,
+    "labeltool/services/background_tasks.py": 1,
+    "labeltool/models.py": 1
+  },
+  "forbid_utf8_bom": true,
+  "forbidden_tracked_globs": [
+    "*.pyc",
+    "*.pyo",
+    ".env"
+  ],
+  "ignore_dirs": [
+    ".git",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    ".pytest_cache"
+  ],
+  "code_extensions": [
+    ".py"
+  ]
+}
