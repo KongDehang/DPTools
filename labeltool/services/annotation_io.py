@@ -8,6 +8,7 @@ import numpy as np
 
 from ..constants import FORMAT_SUFFIX
 from ..models import Box
+from .annotation_diagnostics import LoadDiagnostic, LoadResult, load_with_diagnostics
 from .class_manager import ClassManager
 
 
@@ -88,6 +89,14 @@ class AnnotationIO:
         except Exception:
             return {}, 0
         return {}, 0
+
+    def load_annotation_with_diagnostics(
+        self,
+        label_path: str | Path | None,
+        image_size: tuple[int, int],
+        class_manager: ClassManager,
+    ) -> LoadResult:
+        return load_with_diagnostics(label_path, image_size, class_manager, mask_loader=self._load_mask_png)
 
     def load_annotation(
         self,

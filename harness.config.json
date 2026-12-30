@@ -6,6 +6,7 @@
   "pure_dirs": [
     "labeltool/models.py",
     "labeltool/services/annotation_io.py",
+    "labeltool/services/annotation_diagnostics.py",
     "labeltool/services/class_manager.py",
     "labeltool/services/dataset.py",
     "labeltool/services/history.py",
