@@ -1,4 +1,16 @@
-# Python caches
+# Python caches & test artifacts
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtualenvs & IDE
+.venv/
+venv/
 .vscode/
+.idea/
+*.egg-info/
+dist/
+build/
