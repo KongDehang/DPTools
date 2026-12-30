@@ -95,8 +95,16 @@ class AnnotationIO:
         label_path: str | Path | None,
         image_size: tuple[int, int],
         class_manager: ClassManager,
+        *,
+        sync_yaml: bool = False,
     ) -> LoadResult:
-        return load_with_diagnostics(label_path, image_size, class_manager, mask_loader=self._load_mask_png)
+        return load_with_diagnostics(
+            label_path,
+            image_size,
+            class_manager,
+            mask_loader=self._load_mask_png,
+            sync_yaml=sync_yaml,
+        )
 
     def load_annotation(
         self,

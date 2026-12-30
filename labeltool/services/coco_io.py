@@ -1,9 +1,10 @@
-"""Pure headless COCO JSON bidirectional export and import service."""
+"""Pure headless COCO JSON bidirectional export and import service (path-safe & read-only export)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from ..models import Box
 from .annotation_io import AnnotationIO
 from .class_manager import ClassManager
 from .dataset import DatasetService
+from .geometry import shoelace_area, validate_safe_rel_path
 
 
 @dataclass(slots=True)
@@ -52,18 +54,22 @@ class CocoIO:
         class_manager: ClassManager | None = None,
     ) -> CocoExportSummary:
         root = Path(root_dir)
+        if not root.exists() or not root.is_dir():
+            raise FileNotFoundError(f"Dataset directory not found: {root}")
         out_path = Path(output_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
         dataset = DatasetService()
         image_paths = dataset.scan(root)
 
+        # Detached read-only ClassManager: never mutates source data.yaml on disk (P0-3)
         cm = ClassManager()
         if class_manager is not None:
             cm.restore(class_manager.snapshot())
-            cm.root_dir = root
         else:
             cm.load_from_root(root)
+        cm.root_dir = None
+        cm.yaml_path = None
 
         images_payload: list[dict[str, Any]] = []
         annotations_payload: list[dict[str, Any]] = []
@@ -71,7 +77,11 @@ class CocoIO:
         skipped_corrupt = 0
 
         for image_id, image_path in enumerate(image_paths, start=1):
-            width, height = read_image_size(image_path)
+            try:
+                width, height = read_image_size(image_path)
+            except (OSError, ValueError):
+                skipped_corrupt += 1
+                continue
             rel_name = dataset.display_name(image_path).replace("\\", "/")
             images_payload.append(
                 {
@@ -86,7 +96,9 @@ class CocoIO:
             if not label_path:
                 continue
 
-            load_res = self.annotation_io.load_annotation_with_diagnostics(label_path, (width, height), cm)
+            load_res = self.annotation_io.load_annotation_with_diagnostics(
+                label_path, (width, height), cm, sync_yaml=False
+            )
             if load_res.has_errors and not load_res.boxes:
                 skipped_corrupt += 1
                 continue
@@ -96,17 +108,20 @@ class CocoIO:
                 ordered = box.ordered()
                 bbox_w = float(ordered.x2 - ordered.x1)
                 bbox_h = float(ordered.y2 - ordered.y1)
-                bbox = [float(ordered.x1), float(ordered.y1), bbox_w, bbox_h]
-                poly_pts = box.polygon_points()
-                flat_seg = [float(coord) for pt in poly_pts for coord in pt]
-                area = float(box.area())
+                if bbox_w <= 0.0 or bbox_h <= 0.0:
+                    continue
+                poly_pts = [(float(x), float(y)) for x, y in box.polygon_points()]
+                area = shoelace_area(poly_pts) if box.is_polygon else (bbox_w * bbox_h)
+                if area <= 0.0:
+                    continue
+                flat_seg = [coord for pt in poly_pts for coord in pt]
                 annotations_payload.append(
                     {
                         "id": ann_id,
                         "image_id": image_id,
                         "category_id": int(cat_id),
-                        "bbox": bbox,
-                        "area": area,
+                        "bbox": [float(ordered.x1), float(ordered.y1), bbox_w, bbox_h],
+                        "area": round(area, 4),
                         "segmentation": [flat_seg] if len(flat_seg) >= 6 else [],
                         "iscrowd": 0,
                     }
@@ -148,7 +163,9 @@ class CocoIO:
         boxes_by_file: dict[str, tuple[tuple[int, int], list[Box]]] = {}
         for img in data.get("images", []):
             img_id = int(img["id"])
-            fname = str(img.get("file_name", f"{img_id}.jpg"))
+            fname = str(img.get("file_name", "")).strip() or f"{img_id}.jpg"
+            if fname in boxes_by_file:
+                raise ValueError(f"Duplicate image file_name in COCO JSON: {fname!r}")
             size = (int(img.get("width", 0)), int(img.get("height", 0)))
             images_by_id[img_id] = (fname, size)
             boxes_by_file[fname] = (size, [])
@@ -160,9 +177,7 @@ class CocoIO:
             fname, (width, height) = images_by_id[img_id]
             cid = int(ann["category_id"])
             class_name = categories.setdefault(cid, f"ID {cid}")
-            box = self._annotation_to_box(ann, class_name, width, height)
-            if box is not None:
-                boxes_by_file[fname][1].append(box)
+            boxes_by_file[fname][1].extend(self._annotation_to_boxes(ann, class_name, width, height))
 
         return boxes_by_file, categories
 
@@ -180,6 +195,20 @@ class CocoIO:
         out_dir.mkdir(parents=True, exist_ok=True)
         boxes_by_file, categories = self.load_coco(coco_json)
 
+        suffix = {"json": ".json", "txt": ".txt", "xml": ".xml"}[target_format]
+        resolved_targets: list[tuple[str, Path, tuple[int, int], list[Box]]] = []
+        seen_targets: set[Path] = set()
+
+        # Validate ALL paths and sizes up front before writing any file (P0-1 & P1-7)
+        for file_name, (size, boxes) in boxes_by_file.items():
+            if target_format == "txt" and (size[0] <= 0 or size[1] <= 0):
+                raise ValueError(f"Cannot export YOLO TXT without positive image dimensions for {file_name!r}")
+            target_file = validate_safe_rel_path(file_name, out_dir, suffix)
+            if target_file in seen_targets:
+                raise ValueError(f"Target annotation path collision detected for {file_name!r} -> {target_file}")
+            seen_targets.add(target_file)
+            resolved_targets.append((file_name, target_file, size, boxes))
+
         cm = ClassManager()
         cm.root_dir = out_dir
         cm.yaml_path = out_dir / "data.yaml"
@@ -187,13 +216,9 @@ class CocoIO:
             cm.ensure_id(cid, name)
         cm.sync_to_yaml(force=True)
 
-        suffix = {"json": ".json", "txt": ".txt", "xml": ".xml"}[target_format]
         files_written = 0
         total_annotations = 0
-
-        for file_name, (size, boxes) in boxes_by_file.items():
-            stem = Path(file_name).stem
-            target_file = out_dir / f"{stem}{suffix}"
+        for file_name, target_file, size, boxes in resolved_targets:
             self.annotation_io.save_annotation(
                 target_file,
                 boxes,
@@ -211,34 +236,57 @@ class CocoIO:
             category_count=len(categories),
         )
 
-    def _annotation_to_box(
+    def _annotation_to_boxes(
         self,
         ann: dict[str, Any],
         class_name: str,
         width: int,
         height: int,
-    ) -> Box | None:
+    ) -> list[Box]:
         bbox = ann.get("bbox")
         seg = ann.get("segmentation")
+        results: list[Box] = []
 
-        # Distinguish true polygon vs 4-corner axis-aligned rectangle stored in segmentation
-        if isinstance(seg, list) and seg and isinstance(seg[0], list) and len(seg[0]) >= 6:
-            coords = [float(v) for v in seg[0]]
-            pts = [(int(round(coords[i])), int(round(coords[i + 1]))) for i in range(0, len(coords) - 1, 2)]
-            if not self._is_axis_aligned_rect(pts, bbox):
+        if isinstance(seg, list) and seg:
+            for part in seg:
+                if not isinstance(part, list) or len(part) < 6 or len(part) % 2 != 0:
+                    continue
+                try:
+                    coords = [float(v) for v in part]
+                except (TypeError, ValueError):
+                    continue
+                if not all(math.isfinite(v) for v in coords):
+                    continue
+                pts = [(int(round(coords[i])), int(round(coords[i + 1]))) for i in range(0, len(coords), 2)]
+                if len(seg) == 1 and self._is_axis_aligned_rect(pts, bbox):
+                    break
+                if shoelace_area([(float(x), float(y)) for x, y in pts]) <= 0.0:
+                    continue
                 box = Box.from_polygon(pts, class_name)
-                return box.clamp(width, height) if width > 0 and height > 0 else box.ordered()
+                results.append(box.clamp(width, height) if width > 0 and height > 0 else box.ordered())
+            if results:
+                return results
 
         if isinstance(bbox, list) and len(bbox) == 4:
-            x, y, w, h = [float(v) for v in bbox]
+            try:
+                x, y, w, h = [float(v) for v in bbox]
+            except (TypeError, ValueError):
+                return []
+            if not all(math.isfinite(v) for v in (x, y, w, h)) or w <= 0.0 or h <= 0.0:
+                return []
             box = Box(int(round(x)), int(round(y)), int(round(x + w)), int(round(y + h)), class_name)
-            return box.clamp(width, height) if width > 0 and height > 0 else box.ordered()
+            return [box.clamp(width, height) if width > 0 and height > 0 else box.ordered()]
 
-        return None
+        return []
 
     def _is_axis_aligned_rect(self, pts: list[tuple[int, int]], bbox: Any) -> bool:
         if len(pts) != 4 or not isinstance(bbox, list) or len(bbox) != 4:
             return False
-        x, y, w, h = [int(round(float(v))) for v in bbox]
-        expected = {(x, y), (x + w, y), (x + w, y + h), (x, y + h)}
-        return set(pts) == expected
+        try:
+            x, y, w, h = [float(v) for v in bbox]
+        except (TypeError, ValueError):
+            return False
+        if not all(math.isfinite(v) for v in (x, y, w, h)):
+            return False
+        x1, y1, x2, y2 = int(round(x)), int(round(y)), int(round(x + w)), int(round(y + h))
+        return set(pts) == {(x1, y1), (x2, y1), (x2, y2), (x1, y2)}

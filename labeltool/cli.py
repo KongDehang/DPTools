@@ -47,15 +47,24 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     if args.command == "audit":
-        svc = DatasetAuditService(
-            duplicate_iou_threshold=args.iou_threshold,
-            imbalance_ratio_threshold=args.imbalance_ratio,
-        )
-        report = svc.audit(args.dataset_dir)
+        try:
+            svc = DatasetAuditService(
+                duplicate_iou_threshold=args.iou_threshold,
+                imbalance_ratio_threshold=args.imbalance_ratio,
+            )
+            report = svc.audit(args.dataset_dir)
+        except ValueError as exc:
+            print(f"[AUDIT ERROR] {exc}", file=sys.stderr)
+            return 2
+
         if args.json_out:
-            Path(args.json_out).write_text(report.to_json(), encoding="utf-8")
+            out_json = Path(args.json_out)
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(report.to_json(), encoding="utf-8")
         if args.md_out:
-            Path(args.md_out).write_text(report.to_markdown(), encoding="utf-8")
+            out_md = Path(args.md_out)
+            out_md.parent.mkdir(parents=True, exist_ok=True)
+            out_md.write_text(report.to_markdown(), encoding="utf-8")
         print(
             f"[AUDIT] score={report.quality_score:.1f}/100 | "
             f"images={report.total_images} boxes={report.total_boxes} | "
@@ -66,7 +75,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "export-coco":
-        summary = CocoIO().export_dataset(args.dataset_dir, args.output)
+        try:
+            summary = CocoIO().export_dataset(args.dataset_dir, args.output)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            print(f"[COCO EXPORT ERROR] {exc}", file=sys.stderr)
+            return 2
         print(
             f"[COCO EXPORT] wrote {summary.output_path} | "
             f"images={summary.image_count} annotations={summary.annotation_count} categories={summary.category_count}"
@@ -74,7 +87,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "import-coco":
-        summary = CocoIO().import_coco(args.coco_json, args.output_dir, target_format=args.target_format)
+        try:
+            summary = CocoIO().import_coco(args.coco_json, args.output_dir, target_format=args.target_format)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            print(f"[COCO IMPORT ERROR] {exc}", file=sys.stderr)
+            return 2
         print(
             f"[COCO IMPORT] wrote {summary.files_written} files to {summary.output_dir} | "
             f"annotations={summary.annotation_count} categories={summary.category_count}"

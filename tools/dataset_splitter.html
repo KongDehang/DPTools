@@ -362,7 +362,31 @@
         }
 
         function naturalCompare(leftValue, rightValue) {
-            return String(leftValue).localeCompare(String(rightValue), undefined, { numeric: true, sensitivity: 'base' });
+            const leftStr = String(leftValue);
+            const rightStr = String(rightValue);
+            const leftParts = leftStr.split(/(\d+)/);
+            const rightParts = rightStr.split(/(\d+)/);
+            const len = Math.min(leftParts.length, rightParts.length);
+            for (let i = 0; i < len; i += 1) {
+                const a = leftParts[i];
+                const b = rightParts[i];
+                if (a === b) continue;
+                const aNum = /^\d+$/.test(a);
+                const bNum = /^\d+$/.test(b);
+                if (aNum && bNum) {
+                    const diff = Number(a) - Number(b);
+                    if (diff !== 0) return diff;
+                }
+                const la = a.toLowerCase();
+                const lb = b.toLowerCase();
+                if (la < lb) return -1;
+                if (la > lb) return 1;
+                return a < b ? -1 : 1;
+            }
+            if (leftParts.length !== rightParts.length) {
+                return leftParts.length - rightParts.length;
+            }
+            return leftStr < rightStr ? -1 : (leftStr > rightStr ? 1 : 0);
         }
 
         function getCurrentDatasetTotal() {
@@ -534,9 +558,7 @@
                     throw new Error('比例总和必须大于 0');
                 }
 
-                const trainCount = Math.round((train / total) * totalFiles);
-                const validCount = Math.round((valid / total) * totalFiles);
-                const testCount = totalFiles - trainCount - validCount;
+                const [trainCount, validCount, testCount] = allocateCountsByWeights(totalFiles, [train, valid, test]);
                 return { train: trainCount, valid: validCount, test: testCount, total: totalFiles };
             }
 
@@ -1276,9 +1298,24 @@
         function log(message) {
             const entry = document.createElement('div');
             entry.className = 'mb-1 border-b border-slate-100 pb-1 last:border-b-0 last:pb-0';
-            entry.innerHTML = `<span class="text-slate-500">[${new Date().toLocaleTimeString()}]</span> ${message}`;
+            const ts = document.createElement('span');
+            ts.className = 'text-slate-500';
+            ts.textContent = `[${new Date().toLocaleTimeString()}] `;
+            const body = document.createElement('span');
+            body.textContent = String(message);
+            entry.appendChild(ts);
+            entry.appendChild(body);
             logContainer.appendChild(entry);
             logContainer.scrollTop = logContainer.scrollHeight;
+        }
+
+        function renderResultSummary(items) {
+            resultDetails.textContent = '';
+            for (const text of items) {
+                const li = document.createElement('li');
+                li.textContent = String(text);
+                resultDetails.appendChild(li);
+            }
         }
 
         function updateProgress(percent, text) {
@@ -1459,12 +1496,13 @@
                     reporter.finish('数据集划分完成!');
                     updateProgress(100, '数据集划分完成!');
 
-                    resultDetails.innerHTML = `
-                        <li>训练集: ${trainCount} 个文件对</li>
-                        <li>验证集: ${validCount} 个文件对</li>
-                        <li>测试集: ${testCount} 个文件对</li>
-                        <li>存储位置: ${destPath.value}</li>
-                    `;
+                    renderResultSummary([
+                        `训练集: ${trainCount} 个文件对`,
+                        `验证集: ${validCount} 个文件对`,
+                        `测试集: ${testCount} 个文件对`,
+                        `随机策略: ${rngConfig.useRandom ? (rngConfig.useSeed ? `固定种子 Seed=${rngConfig.seed}` : '非固定随机') : '顺序划分'}`,
+                        `存储位置: ${destPath.value}`,
+                    ]);
                 } else {
                     const imageExts = parseExtensions(imageExtensions.value);
 
@@ -1548,13 +1586,14 @@
                     reporter.finish('分类数据集划分完成!');
                     updateProgress(100, '分类数据集划分完成!');
 
-                    resultDetails.innerHTML = `
-                        <li>训练集: ${splitTargets.train} 个样本</li>
-                        <li>验证集: ${splitTargets.valid} 个样本</li>
-                        <li>测试集: ${splitTargets.test} 个样本</li>
-                        <li>类别数: ${classEntries.length}</li>
-                        <li>存储位置: ${destPath.value}</li>
-                    `;
+                    renderResultSummary([
+                        `训练集: ${splitTargets.train} 个样本`,
+                        `验证集: ${splitTargets.valid} 个样本`,
+                        `测试集: ${splitTargets.test} 个样本`,
+                        `类别数: ${classEntries.length}`,
+                        `随机策略: ${rngConfig.useRandom ? (rngConfig.useSeed ? `固定种子 Seed=${rngConfig.seed}` : '非固定随机') : '顺序划分'}`,
+                        `存储位置: ${destPath.value}`,
+                    ]);
                 }
 
                 successMessage.classList.remove('hidden');
@@ -1649,6 +1688,9 @@
             shuffleArray,
             getActiveRngConfig,
             planDeterministicSplit,
+            naturalCompare,
+            getSplitTargets,
+            log,
         };
 
         updateDatasetTypeUI();

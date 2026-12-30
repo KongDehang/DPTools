@@ -9,6 +9,7 @@
     "labeltool/services/annotation_diagnostics.py",
     "labeltool/services/class_manager.py",
     "labeltool/services/dataset.py",
+    "labeltool/services/geometry.py",
     "labeltool/services/history.py",
     "labeltool/services/coco_io.py",
     "labeltool/services/dataset_audit.py",

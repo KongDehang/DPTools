@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -26,6 +27,7 @@ class DatasetAuditDialog(QDialog):
         super().__init__(parent)
         self.report = report
         self.setWindowTitle("数据集质量体检报告 (Dataset Quality Audit)")
+        self.setStyleSheet("QDialog { background: #161d26; color: #e7edf5; }")
         self.resize(860, 560)
 
         layout = QVBoxLayout(self)
@@ -40,6 +42,7 @@ class DatasetAuditDialog(QDialog):
         layout.addWidget(summary_label)
 
         self.table = QTableWidget(len(report.issues), 4, self)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setHorizontalHeaderLabels(["严重级", "缺陷码", "文件", "详细说明"])
         self.table.horizontalHeader().setStretchLastSection(True)
         for row, issue in enumerate(report.issues):
@@ -72,12 +75,20 @@ class DatasetAuditDialog(QDialog):
         target, _ = QFileDialog.getSaveFileName(self, "导出 JSON 体检报告", "dataset_audit.json", "JSON (*.json)")
         if not target:
             return
-        Path(target).write_text(self.report.to_json(), encoding="utf-8")
+        try:
+            Path(target).write_text(self.report.to_json(), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "导出失败", f"无法写入文件：{exc}")
+            return
         QMessageBox.information(self, "导出成功", f"已保存 JSON 报告至：{target}")
 
     def _export_markdown(self) -> None:
         target, _ = QFileDialog.getSaveFileName(self, "导出 Markdown 体检报告", "dataset_audit.md", "Markdown (*.md)")
         if not target:
             return
-        Path(target).write_text(self.report.to_markdown(), encoding="utf-8")
+        try:
+            Path(target).write_text(self.report.to_markdown(), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "导出失败", f"无法写入文件：{exc}")
+            return
         QMessageBox.information(self, "导出成功", f"已保存 Markdown 报告至：{target}")

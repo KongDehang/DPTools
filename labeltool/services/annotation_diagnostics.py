@@ -1,4 +1,4 @@
-"""Structured diagnostic annotation parser (never silently swallows corruption)."""
+"""Structured diagnostic annotation parser (never silently swallows corruption or mutates disk)."""
 
 from __future__ import annotations
 
@@ -6,11 +6,15 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
+import re
 from typing import Callable
 import xml.etree.ElementTree as ET
 
 from ..models import Box
 from .class_manager import ClassManager
+from .geometry import shoelace_area
+
+_STRICT_UINT_RE = re.compile(r"^\d+$")
 
 
 @dataclass(slots=True)
@@ -36,6 +40,8 @@ def load_with_diagnostics(
     image_size: tuple[int, int],
     class_manager: ClassManager,
     mask_loader: Callable[[Path, ClassManager, int, int], list[Box]] | None = None,
+    *,
+    sync_yaml: bool = False,
 ) -> LoadResult:
     if not label_path:
         return LoadResult()
@@ -63,7 +69,7 @@ def load_with_diagnostics(
     else:
         diagnostics.append(LoadDiagnostic("UNSUPPORTED_FORMAT", f"Unsupported label format: {path.suffix}"))
 
-    if class_manager.is_dirty:
+    if sync_yaml and class_manager.is_dirty:
         class_manager.sync_to_yaml()
     return LoadResult(boxes=boxes, diagnostics=diagnostics)
 
@@ -73,35 +79,68 @@ def _load_json_diag(path: Path, cm: ClassManager, width: int, height: int) -> tu
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return [], [LoadDiagnostic("CORRUPT_JSON", f"Invalid JSON in {path.name}: {exc}")]
-    if not isinstance(data, dict) or not isinstance(data.get("shapes", []), list):
+    if not isinstance(data, dict) or "shapes" not in data or not isinstance(data["shapes"], list):
         return [], [LoadDiagnostic("CORRUPT_JSON", f"Missing valid 'shapes' list in {path.name}")]
 
     boxes: list[Box] = []
     diagnostics: list[LoadDiagnostic] = []
-    for idx, shape in enumerate(data.get("shapes", []), 1):
+    for idx, shape in enumerate(data["shapes"], 1):
         if not isinstance(shape, dict):
             diagnostics.append(LoadDiagnostic("DEGENERATE_SHAPE", f"Shape #{idx} is not an object"))
             continue
-        points = shape.get("points", [])
-        if not isinstance(points, list) or len(points) < 2:
+        raw_points = shape.get("points")
+        if not isinstance(raw_points, list) or len(raw_points) < 2:
             diagnostics.append(LoadDiagnostic("DEGENERATE_SHAPE", f"Shape #{idx} has fewer than 2 points"))
             continue
+        pts: list[tuple[float, float]] = []
+        bad_pt = False
+        non_finite = False
+        for pt in raw_points:
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                bad_pt = True
+                break
+            try:
+                fx, fy = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError):
+                bad_pt = True
+                break
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                non_finite = True
+                break
+            pts.append((fx, fy))
+        if non_finite:
+            diagnostics.append(LoadDiagnostic("NON_FINITE_COORD", f"Shape #{idx} contains NaN/Inf coordinate"))
+            continue
+        if bad_pt:
+            diagnostics.append(LoadDiagnostic("DEGENERATE_SHAPE", f"Shape #{idx} contains malformed vertex"))
+            continue
+
         class_name = cm.resolve_label_token(str(shape.get("label", "object")))
         shape_type = str(shape.get("shape_type", "") or "").strip().lower()
-        try:
-            if shape_type == "polygon" or len(points) >= 3:
-                boxes.append(Box.from_polygon(points, class_name).clamp(width, height))
-            else:
-                boxes.append(Box.from_points(points[:2], class_name).clamp(width, height))
-        except (ValueError, TypeError) as exc:
-            diagnostics.append(LoadDiagnostic("DEGENERATE_SHAPE", f"Shape #{idx}: {exc}"))
+        if shape_type == "polygon" or len(pts) >= 3:
+            if len(pts) < 3 or shoelace_area(pts) <= 0.0:
+                diagnostics.append(LoadDiagnostic("DEGENERATE_SHAPE", f"Polygon #{idx} has <3 vertices or zero area"))
+                continue
+            boxes.append(Box.from_polygon(pts, class_name).clamp(width, height))
+        else:
+            (x1, y1), (x2, y2) = pts[0], pts[1]
+            if abs(x2 - x1) <= 0.0 or abs(y2 - y1) <= 0.0:
+                diagnostics.append(LoadDiagnostic("DEGENERATE_SHAPE", f"Rectangle #{idx} has zero width or height"))
+                continue
+            boxes.append(Box.from_points(pts[:2], class_name).clamp(width, height))
     return boxes, diagnostics
 
 
 def _load_xml_diag(path: Path, cm: ClassManager, width: int, height: int) -> tuple[list[Box], list[LoadDiagnostic]]:
     try:
-        root = ET.parse(path).getroot()
-    except (OSError, ET.ParseError) as exc:
+        raw_xml = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], [LoadDiagnostic("CORRUPT_XML", f"Cannot read XML {path.name}: {exc}")]
+    if "<!ENTITY" in raw_xml.upper() or "<!DOCTYPE" in raw_xml.upper():
+        return [], [LoadDiagnostic("CORRUPT_XML", f"Rejected XML with DTD/ENTITY declaration: {path.name}")]
+    try:
+        root = ET.fromstring(raw_xml)
+    except ET.ParseError as exc:
         return [], [LoadDiagnostic("CORRUPT_XML", f"Invalid XML in {path.name}: {exc}")]
 
     boxes: list[Box] = []
@@ -113,22 +152,21 @@ def _load_xml_diag(path: Path, cm: ClassManager, width: int, height: int) -> tup
             diagnostics.append(LoadDiagnostic("DEGENERATE_SHAPE", f"XML object #{idx} missing name or bndbox"))
             continue
         try:
-            coords = [
-                float(bndbox.findtext("xmin", "")),
-                float(bndbox.findtext("ymin", "")),
-                float(bndbox.findtext("xmax", "")),
-                float(bndbox.findtext("ymax", "")),
-            ]
+            x1 = float(bndbox.findtext("xmin", ""))
+            y1 = float(bndbox.findtext("ymin", ""))
+            x2 = float(bndbox.findtext("xmax", ""))
+            y2 = float(bndbox.findtext("ymax", ""))
         except ValueError as exc:
             diagnostics.append(LoadDiagnostic("CORRUPT_XML", f"XML object #{idx} invalid bbox: {exc}"))
             continue
-        if not all(math.isfinite(v) for v in coords):
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
             diagnostics.append(LoadDiagnostic("NON_FINITE_COORD", f"XML object #{idx} has NaN/Inf coordinate"))
             continue
+        if x2 <= x1 or y2 <= y1:
+            diagnostics.append(LoadDiagnostic("DEGENERATE_SHAPE", f"XML object #{idx} has inverted or zero-area bbox"))
+            continue
         class_name = cm.resolve_label_token(name_node.text or "object")
-        boxes.append(
-            Box(int(round(coords[0])), int(round(coords[1])), int(round(coords[2])), int(round(coords[3])), class_name).clamp(width, height)
-        )
+        boxes.append(Box(int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2)), class_name).clamp(width, height))
     return boxes, diagnostics
 
 
@@ -148,6 +186,9 @@ def _load_txt_diag(path: Path, cm: ClassManager, width: int, height: int) -> tup
         if len(parts) < 5:
             diagnostics.append(LoadDiagnostic("CORRUPT_TXT_LINE", f"Line {line_no} has {len(parts)} columns (expected >= 5)", line=line_no))
             continue
+        if not _STRICT_UINT_RE.match(parts[0]):
+            diagnostics.append(LoadDiagnostic("CORRUPT_TXT_LINE", f"Line {line_no} has invalid class ID token {parts[0]!r}", line=line_no))
+            continue
         try:
             values = [float(v) for v in parts[1:]]
         except ValueError:
@@ -156,15 +197,18 @@ def _load_txt_diag(path: Path, cm: ClassManager, width: int, height: int) -> tup
         if not all(math.isfinite(v) for v in values):
             diagnostics.append(LoadDiagnostic("NON_FINITE_COORD", f"Line {line_no} contains NaN or Inf coordinate", line=line_no))
             continue
-        try:
-            class_name = cm.ensure_id(int(float(parts[0])))
-        except ValueError:
-            class_name = cm.resolve_label_token(parts[0])
+        class_name = cm.ensure_id(int(parts[0]))
         if len(parts) >= 7 and (len(parts) - 1) % 2 == 0:
-            points = [(int(round(values[i] * width)), int(round(values[i + 1] * height))) for i in range(0, len(values), 2)]
-            boxes.append(Box.from_polygon(points, class_name).clamp(width, height))
+            pts = [(values[i] * width, values[i + 1] * height) for i in range(0, len(values), 2)]
+            if shoelace_area(pts) <= 0.0:
+                diagnostics.append(LoadDiagnostic("DEGENERATE_SHAPE", f"Line {line_no} polygon has zero area", line=line_no))
+                continue
+            boxes.append(Box.from_polygon(pts, class_name).clamp(width, height))
         elif len(parts) == 5:
-            cx, cy, bw, bh = values[:4]
+            cx, cy, bw, bh = values
+            if bw <= 0.0 or bh <= 0.0:
+                diagnostics.append(LoadDiagnostic("DEGENERATE_SHAPE", f"Line {line_no} YOLO box has non-positive width/height", line=line_no))
+                continue
             boxes.append(
                 Box(
                     int(round((cx - bw / 2.0) * width)),
